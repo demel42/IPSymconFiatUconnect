@@ -19,7 +19,7 @@
 	"category": "target",
 	"locale": {
 		"de": {
-			"Reset update interval to default": "Aktualisierungs-Intervall auf Standardwært zurücksetzen"
+			"Reset update interval to default": "Aktualisierungs-Intervall auf Standardwert zurücksetzen"
 		}
 	}
 }

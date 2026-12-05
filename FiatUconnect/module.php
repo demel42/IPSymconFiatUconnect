@@ -32,6 +32,8 @@ class FiatUconnect extends IPSModule
 
     private $SemaphoreID;
 
+    private $debugSecrets = [];
+
     public function __construct(string $InstanceID)
     {
         parent::__construct($InstanceID);
@@ -80,7 +82,10 @@ class FiatUconnect extends IPSModule
         parent::MessageSink($timestamp, $senderID, $message, $data);
 
         if ($message == IPS_KERNELMESSAGE && $data[0] == KR_READY) {
-            $this->OverwriteUpdateInterval();
+            $module_disable = $this->ReadPropertyBoolean('module_disable');
+            if ($module_disable == false) {
+                $this->SetUpdateInterval();
+            }
         }
     }
 
@@ -161,7 +166,7 @@ class FiatUconnect extends IPSModule
         $this->MaintainStatus(IS_ACTIVE);
 
         if (IPS_GetKernelRunlevel() == KR_READY) {
-            $this->OverwriteUpdateInterval();
+            $this->SetUpdateInterval();
         }
     }
 
@@ -270,7 +275,7 @@ class FiatUconnect extends IPSModule
             'items'     => $items,
         ];
 
-        $formActions[] = $this->GetInformationFormAction();
+        $formActions[] = $this->GetInformationFormAction(true);
         $formActions[] = $this->GetReferencesFormAction();
 
         return $formActions;
@@ -282,6 +287,8 @@ class FiatUconnect extends IPSModule
             $min = $this->ReadAttributeString('external_update_interval');
             if ($min == '') {
                 $min = $this->ReadPropertyInteger('update_interval');
+            } else {
+                $min = (int) $min;
             }
         }
         $this->MaintainTimer('UpdateStatus', $min * 60 * 1000);
@@ -292,7 +299,7 @@ class FiatUconnect extends IPSModule
         if (is_null($min)) {
             $this->WriteAttributeString('external_update_interval', '');
         } else {
-            $this->WriteAttributeString('external_update_interval', $min);
+            $this->WriteAttributeString('external_update_interval', (string) $min);
         }
         $this->SetUpdateInterval($min);
     }
@@ -344,12 +351,22 @@ class FiatUconnect extends IPSModule
         }
     }
 
+    private function MaskDebug($data)
+    {
+        $secrets = $this->debugSecrets;
+        $pin = $this->ReadPropertyString('pin');
+        if ($pin != '') {
+            $secrets[] = base64_encode(mb_convert_encoding($pin, 'ISO-8859-1', 'UTF-8'));
+        }
+        return $this->MaskSecrets($data, $secrets, ['pin']);
+    }
+
     private function random_string($length)
     {
         $result = '';
         $characters = 'abcdefghijklmnopqrstuvwxyz0123456789';
         for ($i = 0; $i < $length; $i++) {
-            $result .= substr($characters, rand(0, strlen($characters)), 1);
+            $result .= substr($characters, random_int(0, strlen($characters) - 1), 1);
         }
         return $result;
     }
@@ -382,6 +399,10 @@ class FiatUconnect extends IPSModule
     private function ClearToken()
     {
         $this->WriteAttributeString('ApiSettings', '');
+        if ($this->CheckStatus() == self::$STATUS_INVALID) {
+            $this->SendDebug(__FUNCTION__, $this->GetStatusText() . ' => skip login', 0);
+            return;
+        }
         $this->Login();
     }
 
@@ -419,8 +440,8 @@ class FiatUconnect extends IPSModule
             CURLOPT_TIMEOUT        => 30,
         ];
 
-        $this->SendDebug(__FUNCTION__, 'http-GET, url=' . $url, 0);
-        $this->SendDebug(__FUNCTION__, '... header=' . print_r($header, true), 0);
+        $this->SendDebug(__FUNCTION__, 'http-GET, url=' . $this->MaskDebug($url), 0);
+        $this->SendDebug(__FUNCTION__, '... header=' . $this->MaskDebug($header), 0);
 
         $time_start = microtime(true);
 
@@ -462,12 +483,20 @@ class FiatUconnect extends IPSModule
             $header_size = $curl_info['header_size'];
             $head = substr($response, 0, $header_size);
             $body = substr($response, $header_size);
-            $this->SendDebug(__FUNCTION__, ' => head=' . $head, 0);
-            $this->SendDebug(__FUNCTION__, ' => body=' . $body, 0);
+            $this->SendDebug(__FUNCTION__, ' => head=' . $this->MaskDebug($head), 0);
+            $this->SendDebug(__FUNCTION__, ' => body=' . $this->MaskDebug($body), 0);
 
             preg_match_all('/^Set-Cookie:\s+(.*);/miU', $head, $results);
             $cookies = explode(';', implode(';', $results[1]));
-            $this->SendDebug(__FUNCTION__, ' => cookies=' . print_r($cookies, true), 0);
+            if ($this->GetUnmaskSecretsUntil() > 0) {
+                $this->SendDebug(__FUNCTION__, ' => cookies=' . print_r($cookies, true), 0);
+            } else {
+                $names = [];
+                foreach ($cookies as $cookie) {
+                    $names[] = trim(explode('=', $cookie, 2)[0]);
+                }
+                $this->SendDebug(__FUNCTION__, ' => cookies=' . implode(', ', $names) . ' (values hidden)', 0);
+            }
         }
 
         $collectApiCallStats = $this->ReadPropertyBoolean('collectApiCallStats');
@@ -530,9 +559,9 @@ class FiatUconnect extends IPSModule
             CURLOPT_TIMEOUT        => 30,
         ];
 
-        $this->SendDebug(__FUNCTION__, 'http-POST, url=' . $url, 0);
-        $this->SendDebug(__FUNCTION__, '... header=' . print_r($header, true), 0);
-        $this->SendDebug(__FUNCTION__, '... postfields=' . print_r($postfields, true), 0);
+        $this->SendDebug(__FUNCTION__, 'http-POST, url=' . $this->MaskDebug($url), 0);
+        $this->SendDebug(__FUNCTION__, '... header=' . $this->MaskDebug($header), 0);
+        $this->SendDebug(__FUNCTION__, '... postfields=' . $this->MaskDebug($postfields), 0);
 
         $time_start = microtime(true);
 
@@ -574,9 +603,9 @@ class FiatUconnect extends IPSModule
             $header_size = $curl_info['header_size'];
             $head = substr($response, 0, $header_size);
             $body = substr($response, $header_size);
-            $this->SendDebug(__FUNCTION__, ' => head=' . $head, 0);
-            $this->SendDebug(__FUNCTION__, ' => body=' . $body, 0);
-            $jbody = json_decode($body, true);
+            $this->SendDebug(__FUNCTION__, ' => head=' . $this->MaskDebug($head), 0);
+            $this->SendDebug(__FUNCTION__, ' => body=' . $this->MaskDebug($body), 0);
+            $jbody = @json_decode((string) $body, true);
             if ($jbody == false) {
                 $statuscode = self::$IS_INVALIDDATA;
                 $err = 'invalid/malformed data';
@@ -615,7 +644,7 @@ class FiatUconnect extends IPSModule
         $loginToken = $jbody['sessionInfo']['login_token'];
         $expires_in = $jbody['sessionInfo']['expires_in'];
         $user_id = $jbody['userInfo']['UID'];
-        $this->SendDebug(__FUNCTION__, ' => login_token=' . $loginToken . ', expires_in=' . $expires_in . ', UID=' . $user_id, 0);
+        $this->SendDebug(__FUNCTION__, $this->MaskDebug(' => login_token=' . $loginToken . ', expires_in=' . $expires_in . ', UID=' . $user_id), 0);
 
         $this->SendDebug(__FUNCTION__, '*** accounts.getJWT', 0);
 
@@ -655,8 +684,8 @@ class FiatUconnect extends IPSModule
             CURLOPT_TIMEOUT        => 30,
         ];
 
-        $this->SendDebug(__FUNCTION__, 'http-GET, url=' . $url, 0);
-        $this->SendDebug(__FUNCTION__, '... header=' . print_r($header, true), 0);
+        $this->SendDebug(__FUNCTION__, 'http-GET, url=' . $this->MaskDebug($url), 0);
+        $this->SendDebug(__FUNCTION__, '... header=' . $this->MaskDebug($header), 0);
 
         $time_start = microtime(true);
 
@@ -698,9 +727,9 @@ class FiatUconnect extends IPSModule
             $header_size = $curl_info['header_size'];
             $head = substr($response, 0, $header_size);
             $body = substr($response, $header_size);
-            $this->SendDebug(__FUNCTION__, ' => head=' . $head, 0);
-            $this->SendDebug(__FUNCTION__, ' => body=' . $body, 0);
-            $jbody = json_decode($body, true);
+            $this->SendDebug(__FUNCTION__, ' => head=' . $this->MaskDebug($head), 0);
+            $this->SendDebug(__FUNCTION__, ' => body=' . $this->MaskDebug($body), 0);
+            $jbody = @json_decode((string) $body, true);
             if ($jbody == false) {
                 $statuscode = self::$IS_INVALIDDATA;
                 $err = 'invalid/malformed data';
@@ -725,7 +754,7 @@ class FiatUconnect extends IPSModule
         }
 
         $idToken = $jbody['id_token'];
-        $this->SendDebug(__FUNCTION__, ' => id_token=' . $idToken, 0);
+        $this->SendDebug(__FUNCTION__, $this->MaskDebug(' => id_token=' . $idToken), 0);
 
         $this->SendDebug(__FUNCTION__, '*** token', 0);
 
@@ -764,9 +793,9 @@ class FiatUconnect extends IPSModule
             CURLOPT_TIMEOUT        => 30,
         ];
 
-        $this->SendDebug(__FUNCTION__, 'http-POST, url=' . $url, 0);
-        $this->SendDebug(__FUNCTION__, '... header=' . print_r($header, true), 0);
-        $this->SendDebug(__FUNCTION__, '... postfields=' . print_r($postfields, true), 0);
+        $this->SendDebug(__FUNCTION__, 'http-POST, url=' . $this->MaskDebug($url), 0);
+        $this->SendDebug(__FUNCTION__, '... header=' . $this->MaskDebug($header), 0);
+        $this->SendDebug(__FUNCTION__, '... postfields=' . $this->MaskDebug($postfields), 0);
 
         $time_start = microtime(true);
 
@@ -808,9 +837,9 @@ class FiatUconnect extends IPSModule
             $header_size = $curl_info['header_size'];
             $head = substr($response, 0, $header_size);
             $body = substr($response, $header_size);
-            $this->SendDebug(__FUNCTION__, ' => head=' . $head, 0);
-            $this->SendDebug(__FUNCTION__, ' => body=' . $body, 0);
-            $jbody = json_decode($body, true);
+            $this->SendDebug(__FUNCTION__, ' => head=' . $this->MaskDebug($head), 0);
+            $this->SendDebug(__FUNCTION__, ' => body=' . $this->MaskDebug($body), 0);
+            $jbody = @json_decode((string) $body, true);
             if ($jbody == false) {
                 $statuscode = self::$IS_INVALIDDATA;
                 $err = 'invalid/malformed data';
@@ -842,7 +871,8 @@ class FiatUconnect extends IPSModule
 
         $token = $jbody['Token'];
         $identityId = $jbody['IdentityId'];
-        $this->SendDebug(__FUNCTION__, ' => token=' . $token . ', identityId=' . $identityId, 0);
+        $this->debugSecrets[] = $token;
+        $this->SendDebug(__FUNCTION__, $this->MaskDebug(' => token=' . $token . ', identityId=' . $identityId), 0);
 
         $this->SendDebug(__FUNCTION__, '*** cognito', 0);
 
@@ -882,9 +912,9 @@ class FiatUconnect extends IPSModule
             CURLOPT_TIMEOUT        => 30,
         ];
 
-        $this->SendDebug(__FUNCTION__, 'http-POST, url=' . $url, 0);
-        $this->SendDebug(__FUNCTION__, '... header=' . print_r($header, true), 0);
-        $this->SendDebug(__FUNCTION__, '... postfields=' . print_r($postfields, true), 0);
+        $this->SendDebug(__FUNCTION__, 'http-POST, url=' . $this->MaskDebug($url), 0);
+        $this->SendDebug(__FUNCTION__, '... header=' . $this->MaskDebug($header), 0);
+        $this->SendDebug(__FUNCTION__, '... postfields=' . $this->MaskDebug($postfields), 0);
 
         $time_start = microtime(true);
 
@@ -926,9 +956,9 @@ class FiatUconnect extends IPSModule
             $header_size = $curl_info['header_size'];
             $head = substr($response, 0, $header_size);
             $body = substr($response, $header_size);
-            $this->SendDebug(__FUNCTION__, ' => head=' . $head, 0);
-            $this->SendDebug(__FUNCTION__, ' => body=' . $body, 0);
-            $jbody = json_decode($body, true);
+            $this->SendDebug(__FUNCTION__, ' => head=' . $this->MaskDebug($head), 0);
+            $this->SendDebug(__FUNCTION__, ' => body=' . $this->MaskDebug($body), 0);
+            $jbody = @json_decode((string) $body, true);
             if ($jbody == false) {
                 $statuscode = self::$IS_INVALIDDATA;
                 $err = 'invalid/malformed data';
@@ -943,7 +973,7 @@ class FiatUconnect extends IPSModule
 
         if ($statuscode == 0) {
             $credentials = $jbody['Credentials'];
-            $this->SendDebug(__FUNCTION__, 'credentials=' . print_r($credentials, true), 0);
+            $this->SendDebug(__FUNCTION__, 'credentials=' . $this->MaskDebug($credentials), 0);
         }
 
         $collectApiCallStats = $this->ReadPropertyBoolean('collectApiCallStats');
@@ -973,17 +1003,17 @@ class FiatUconnect extends IPSModule
     private function GetApiSettings()
     {
         $data = $this->ReadAttributeString('ApiSettings');
-        if ($data != false) {
-            $jdata = json_decode($data, true);
-            $this->SendDebug(__FUNCTION__, 'settings=' . print_r($jdata, true), 0);
-            $expiration = isset($jdata['expiration']) ? $jdata['expiration'] : 0;
-            if ($expiration > time()) {
+        $jdata = @json_decode((string) $data, true);
+        if ($jdata != false) {
+            $this->SendDebug(__FUNCTION__, 'settings=' . $this->MaskDebug($jdata), 0);
+            $expiration = $jdata['expiration'] ?? 0;
+            if ($expiration > time() && isset($jdata['credentials'], $jdata['user_id'])) {
                 $this->SendDebug(__FUNCTION__, 'old credentials, valid until ' . date('d.m.y H:i:s', $expiration), 0);
                 return $jdata;
             }
             $this->SendDebug(__FUNCTION__, 'credentials expired', 0);
         } else {
-            $this->SendDebug(__FUNCTION__, 'no/empty buffer "AccessToken"', 0);
+            $this->SendDebug(__FUNCTION__, 'no/empty attribute "ApiSettings"', 0);
         }
         return $this->Login();
     }
@@ -993,6 +1023,9 @@ class FiatUconnect extends IPSModule
         $this->SendDebug(__FUNCTION__, 'path=' . $path, 0);
 
         $settings = $this->GetApiSettings();
+        if ($settings == false) {
+            return false;
+        }
         $credentials = $settings['credentials'];
 
         $url = $this->build_url(self::$api_endpoint . $path, []);
@@ -1037,8 +1070,8 @@ class FiatUconnect extends IPSModule
             CURLOPT_TIMEOUT        => 30,
         ];
 
-        $this->SendDebug(__FUNCTION__, 'http-GET, url=' . $url, 0);
-        $this->SendDebug(__FUNCTION__, '... header=' . print_r($header, true), 0);
+        $this->SendDebug(__FUNCTION__, 'http-GET, url=' . $this->MaskDebug($url), 0);
+        $this->SendDebug(__FUNCTION__, '... header=' . $this->MaskDebug($header), 0);
 
         $time_start = microtime(true);
 
@@ -1080,9 +1113,9 @@ class FiatUconnect extends IPSModule
             $header_size = $curl_info['header_size'];
             $head = substr($response, 0, $header_size);
             $body = substr($response, $header_size);
-            $this->SendDebug(__FUNCTION__, ' => head=' . $head, 0);
-            $this->SendDebug(__FUNCTION__, ' => body=' . $body, 0);
-            $jbody = json_decode($body, true);
+            $this->SendDebug(__FUNCTION__, ' => head=' . $this->MaskDebug($head), 0);
+            $this->SendDebug(__FUNCTION__, ' => body=' . $this->MaskDebug($body), 0);
+            $jbody = @json_decode((string) $body, true);
             if ($jbody == false) {
                 $statuscode = self::$IS_INVALIDDATA;
                 $err = 'invalid/malformed data';
@@ -1111,7 +1144,7 @@ class FiatUconnect extends IPSModule
 
         $this->MaintainStatus(IS_ACTIVE);
 
-        $this->SendDebug(__FUNCTION__, 'data=' . print_r($jbody, true), 0);
+        $this->SendDebug(__FUNCTION__, 'data=' . $this->MaskDebug($jbody), 0);
         return $jbody;
     }
 
@@ -1135,9 +1168,10 @@ class FiatUconnect extends IPSModule
             $path = '/v4/accounts/' . $user_id . '/vehicles/';
             $jdata = $this->CallApi($path);
             if ($jdata != false) {
-                foreach ($jdata['vehicles'] as $vehicle) {
+                $vehicles = (array) $this->GetArrayElem($jdata, 'vehicles', []);
+                foreach ($vehicles as $vehicle) {
                     $this->SendDebug(__FUNCTION__, 'vehicle=' . print_r($vehicle, true), 0);
-                    if ($vehicle['vin'] != $vin) {
+                    if (($vehicle['vin'] ?? '') != $vin) {
                         continue;
                     }
                     $modelDescription = $this->GetArrayElem($vehicle, 'modelDescription', '');
@@ -1259,7 +1293,7 @@ class FiatUconnect extends IPSModule
         }
 
         $pin = $this->ReadPropertyString('pin');
-        if (preg_match('/^([0-9]){4}$/', $pin) == false) {
+        if (preg_match('/^([0-9]){4}$/', $pin) !== 1) {
             $this->SendDebug(__FUNCTION__, 'no valid pin configured', 0);
             return;
         }
@@ -1320,9 +1354,9 @@ class FiatUconnect extends IPSModule
             CURLOPT_TIMEOUT        => 30,
         ];
 
-        $this->SendDebug(__FUNCTION__, 'http-POST, url=' . $url, 0);
-        $this->SendDebug(__FUNCTION__, '... header=' . print_r($header, true), 0);
-        $this->SendDebug(__FUNCTION__, '... postfields=' . print_r($postfields, true), 0);
+        $this->SendDebug(__FUNCTION__, 'http-POST, url=' . $this->MaskDebug($url), 0);
+        $this->SendDebug(__FUNCTION__, '... header=' . $this->MaskDebug($header), 0);
+        $this->SendDebug(__FUNCTION__, '... postfields=' . $this->MaskDebug($postfields), 0);
 
         $time_start = microtime(true);
 
@@ -1349,13 +1383,13 @@ class FiatUconnect extends IPSModule
             $header_size = $curl_info['header_size'];
             $head = substr($response, 0, $header_size);
             $body = substr($response, $header_size);
-            $this->SendDebug(__FUNCTION__, ' => head=' . $head, 0);
-            $this->SendDebug(__FUNCTION__, ' => body=' . $body, 0);
+            $this->SendDebug(__FUNCTION__, ' => head=' . $this->MaskDebug($head), 0);
+            $this->SendDebug(__FUNCTION__, ' => body=' . $this->MaskDebug($body), 0);
             if ($httpcode == 401) {
                 $statuscode = self::$IS_UNAUTHORIZED;
                 $err = 'got http-code ' . $httpcode . ' (unauthorized)';
             } elseif ($httpcode == 403) {
-                $jbody = @json_decode($body, true);
+                $jbody = @json_decode((string) $body, true);
                 if (isset($jbody['name']) && $jbody['name'] == 'INVALID_PIN') {
                     $statuscode = self::$IS_INVALIDPIN;
                     $err = 'invalid pin';
@@ -1372,7 +1406,7 @@ class FiatUconnect extends IPSModule
             }
         }
         if ($statuscode == 0) {
-            $jbody = @json_decode($body, true);
+            $jbody = @json_decode((string) $body, true);
             if ($jbody == false) {
                 $statuscode = self::$IS_INVALIDDATA;
                 $err = 'invalid/malformed data';
@@ -1384,9 +1418,6 @@ class FiatUconnect extends IPSModule
                 $err = '"token" missing';
             }
         }
-
-        $token = $jbody['token'];
-        $this->SendDebug(__FUNCTION__, ' => pin-token=' . $token, 0);
 
         if (in_array($statuscode, [self::$IS_UNAUTHORIZED, self::$IS_INVALIDPIN])) {
             $this->WriteAttributeString('ApiSettings', '');
@@ -1402,6 +1433,9 @@ class FiatUconnect extends IPSModule
             $this->MaintainStatus($statuscode);
             return false;
         }
+
+        $token = $jbody['token'];
+        $this->SendDebug(__FUNCTION__, $this->MaskDebug(' => pin-token=' . $token), 0);
 
         $this->SendDebug(__FUNCTION__, '*** deep refresh', 0);
 
@@ -1455,9 +1489,9 @@ class FiatUconnect extends IPSModule
             CURLOPT_TIMEOUT        => 30,
         ];
 
-        $this->SendDebug(__FUNCTION__, 'http-POST, url=' . $url, 0);
-        $this->SendDebug(__FUNCTION__, '... header=' . print_r($header, true), 0);
-        $this->SendDebug(__FUNCTION__, '... postfields=' . print_r($postfields, true), 0);
+        $this->SendDebug(__FUNCTION__, 'http-POST, url=' . $this->MaskDebug($url), 0);
+        $this->SendDebug(__FUNCTION__, '... header=' . $this->MaskDebug($header), 0);
+        $this->SendDebug(__FUNCTION__, '... postfields=' . $this->MaskDebug($postfields), 0);
 
         $time_start = microtime(true);
 
@@ -1484,15 +1518,15 @@ class FiatUconnect extends IPSModule
             $header_size = $curl_info['header_size'];
             $head = substr($response, 0, $header_size);
             $body = substr($response, $header_size);
-            $this->SendDebug(__FUNCTION__, ' => head=' . $head, 0);
-            $this->SendDebug(__FUNCTION__, ' => body=' . $body, 0);
+            $this->SendDebug(__FUNCTION__, ' => head=' . $this->MaskDebug($head), 0);
+            $this->SendDebug(__FUNCTION__, ' => body=' . $this->MaskDebug($body), 0);
             if ($httpcode == 401) {
                 $statuscode = self::$IS_UNAUTHORIZED;
                 $err = 'got http-code ' . $httpcode . ' (unauthorized)';
             } elseif ($httpcode == 403) {
-                $jbody = @json_decode($body, true);
+                $jbody = @json_decode((string) $body, true);
                 if (isset($jbody['name']) && $jbody['name'] == 'FORBIDDEN') {
-                    $this->SendDebug(__FUNCTION__, ' => forbidden (' . (isset($jbody['debugMsg']) ? $jbody['debugMsg'] : $jbody['name']) . ')', 0);
+                    $this->SendDebug(__FUNCTION__, ' => forbidden (' . ($jbody['debugMsg'] ?? $jbody['name']) . ')', 0);
                     $collectApiCallStats = $this->ReadPropertyBoolean('collectApiCallStats');
                     if ($collectApiCallStats) {
                         $this->ApiCallCollect($url, $err, $statuscode);
@@ -1510,7 +1544,7 @@ class FiatUconnect extends IPSModule
             }
         }
         if ($statuscode == 0) {
-            $jbody = @json_decode($body, true);
+            $jbody = @json_decode((string) $body, true);
             if ($jbody == false) {
                 $statuscode = self::$IS_INVALIDDATA;
                 $err = 'invalid/malformed data';
@@ -1539,7 +1573,7 @@ class FiatUconnect extends IPSModule
 
         $this->MaintainStatus(IS_ACTIVE);
 
-        $this->SendDebug(__FUNCTION__, 'data=' . print_r($jbody, true), 0);
+        $this->SendDebug(__FUNCTION__, 'data=' . $this->MaskDebug($jbody), 0);
         $sec = 10;
         $this->SendDebug(__FUNCTION__, '*** update status in ' . $sec . 's', 0);
         $this->MaintainTimer('UpdateStatus', $sec * 1000);
